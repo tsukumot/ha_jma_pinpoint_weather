@@ -1,10 +1,10 @@
 import logging
 import math
+import requests
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-
-import requests
 from PIL import Image
+from typing import NamedTuple
 from .const import BASE, BASE_NC
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,8 +48,20 @@ COLOR_DICT_GNC = {
     (255, 40, 0): 2,
     (250, 245, 0): 1,
 }
-# ナウキャストの種類ごとのズーム(雨は10、雷・竜巻は8が最大)
-NC_ZOOM = {"rain": 10, "thunder": 8, "tornado": 8}
+
+
+class NcConfig(NamedTuple):
+    num: int
+    element: str
+    zoom: int
+    color: dict
+
+
+NOWCAST_CONFIG = {
+    "rain":    NcConfig(2, "hrpns", 8, COLOR_DICT_NC),
+    "thunder": NcConfig(3, "thns", 8, COLOR_DICT_LNC),
+    "tornado": NcConfig(3, "trns", 8, COLOR_DICT_GNC),
+}
 
 
 def parse_time(s):
@@ -78,20 +90,37 @@ def get_first_minmax(times, lat, lon):
         for key, element in (("min_temp", "min_temp_point"), ("max_temp", "max_temp_point")):
             if key not in result and element in t["elements"]:  # まだ取っていなくて、値があるとき
                 geo = get_temp_geojson(t["basetime"], t["validtime"], element)
-                result[key] = nearest_temp(geo, lat, lon)
+                result[key] = nearest_temp(geo, lat, lon, element)
     return result
 
 
-def nearest_temp(geojson, lat, lon):
+_nearest_idx = {}
+
+
+def nearest_temp(geojson, lat, lon, element="temp_point"):
+    features = geojson["features"]
+    key = (lat, lon, element)
+
+    # 覚えている番号があれば、全地点を調べずにそこだけ見る
+    cached = _nearest_idx.get(key)
+    if cached is not None:
+        i, coord = cached
+        # 同じ番号の地点が、同じ座標のままか確認する(地点の並びが変わっていないか)
+        if i < len(features) and features[i]["geometry"]["coordinates"] == coord:
+            return int(features[i]["properties"]["value"])
+
+    # 初回、または並びが変わっていたときだけ全地点を調べる
+    best_i = None
     best_dist = None
-    best_value = None
-    for f in geojson["features"]:
-        x, y = f["geometry"]["coordinates"]  # x=経度, y=緯度
+    for i, f in enumerate(features):
+        x, y = f["geometry"]["coordinates"]
         dist = (x - lon) ** 2 + (y - lat) ** 2
         if best_dist is None or dist < best_dist:
             best_dist = dist
-            best_value = f["properties"]["value"]
-    return int(best_value)
+            best_i = i
+
+    _nearest_idx[key] = (best_i, features[best_i]["geometry"]["coordinates"])
+    return int(features[best_i]["properties"]["value"])
 
 
 # ---- weather(PNG tile) ----
@@ -123,7 +152,7 @@ def color_to_value(rgba, color_dict, default=None):
 
 
 # ---- まとめ ----
-_cache = {}  # {(緯度, 経度): (前回のtargetTimes, 前回の予報)}
+_cache = {}  # {(緯度, 経度, target): (前回のtargetTimes, 前回の予報)}
 
 
 def get_forecast(lat, lon):
@@ -174,15 +203,11 @@ _cache_nc = {}  # {(緯度, 経度, 種類): (前回のtimes, 前回の合計)}
 
 
 def get_nowcast(lat, lon, trg="rain"):
-    if trg == "rain":
-        num, element, colors = 2, "hrpns", COLOR_DICT_NC
-    elif trg == "thunder":
-        num, element, colors = 3, "thns", COLOR_DICT_LNC
-    elif trg == "tornado":
-        num, element, colors = 3, "trns", COLOR_DICT_GNC
-    else:
+    cfg = NOWCAST_CONFIG.get(trg)
+    if cfg is None:
         raise ValueError(f"未対応のtrg: {trg}")
-    times = get_nc_times(num)
+
+    times = get_nc_times(cfg.num)
     basetime = times[0]["basetime"]
     cached = _cache_nc.get((lat, lon, trg))
     if cached is not None and cached[0] == basetime:
@@ -190,17 +215,17 @@ def get_nowcast(lat, lon, trg="rain"):
 
     nowcast = []
     for t in times:
-        if element not in t["elements"]:
+        if cfg.element not in t["elements"]:
             continue
         if t["basetime"] != basetime:
             continue
         pixel = get_pixel(
-            t["basetime"], t["validtime"], element, lat, lon, z=NC_ZOOM[trg], base=BASE_NC
+            t["basetime"], t["validtime"], cfg.element, lat, lon, z=cfg.zoom, base=BASE_NC
         )
         nowcast.append({
             "basetime": t["basetime"],
             "datetime": parse_time(t["validtime"]).isoformat(),
-            trg: color_to_value(pixel, colors, default=0)
+            trg: color_to_value(pixel, cfg.color, default=0)
         })
 
     nowcast.sort(key=lambda n: n["datetime"])  # 時刻の古い順
@@ -209,39 +234,33 @@ def get_nowcast(lat, lon, trg="rain"):
     return nowcast
 
 
+def get_nowcast_now(lat, lon, trg, nowcast):
+    if not nowcast:
+        return None
+    cfg = NOWCAST_CONFIG.get(trg)
+    basetime = nowcast[0]["basetime"]
+    measured = get_pixel(basetime, basetime, cfg.element, lat, lon, z=cfg.zoom, base=BASE_NC)
+    return color_to_value(measured, cfg.color, default=0)
+
+
 def get_rain_next_hour(lat, lon):
     trg = "rain"
     nowcast = get_nowcast(lat, lon, trg)
     return round(sum(n[trg] for n in nowcast) * 5 / 60, 1)
 
 
-def already_raining(lat, lon):
-    nowcast = get_nowcast(lat, lon, "rain")
+def nc_threshold_to_value(stage):
+    """段階(1〜8)を、COLOR_DICT_NCの何番目かとして値(mm/h)に変換する"""
+    return list(COLOR_DICT_NC.values())[stage - 1]
+
+
+def already_raining(lat, lon, nowcast):
     if not nowcast:
         return False
-    basetime = nowcast[0]["basetime"]
-    measured = get_pixel(basetime, basetime, "hrpns", lat, lon, z=NC_ZOOM["rain"], base=BASE_NC)
-    return color_to_value(measured, COLOR_DICT_NC, default=0) > 0
-
-
-def get_thunder_now(lat, lon):
-    """現在値(basetime = validtime のタイル)を返す"""
-    nowcast = get_nowcast(lat, lon, "thunder")
-    if not nowcast:
-        return None
-    basetime = nowcast[0]["basetime"]
-    pixel = get_pixel(basetime, basetime, "thns", lat, lon, z=NC_ZOOM["thunder"], base=BASE_NC)
-    return color_to_value(pixel, COLOR_DICT_LNC, default=0)
-
-
-def get_tornado_now(lat, lon):
-    """現在値(basetime = validtime のタイル)を返す"""
-    nowcast = get_nowcast(lat, lon, "tornado")
-    if not nowcast:
-        return None
-    basetime = nowcast[0]["basetime"]
-    pixel = get_pixel(basetime, basetime, "trns", lat, lon, z=NC_ZOOM["tornado"], base=BASE_NC)
-    return color_to_value(pixel, COLOR_DICT_GNC, default=0)
+    nc_now = get_nowcast_now(lat, lon, "rain", nowcast)
+    if not nc_now:
+        return False
+    return nc_now >= 0
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.components.weather import (
     Forecast,
@@ -12,6 +12,7 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
+from homeassistant.util import dt as dt_util
 
 from .const import device_info
 from .forecast import get_forecast
@@ -35,12 +36,12 @@ async def async_setup_entry(hass, entry, async_add_entities):
         update_interval=timedelta(minutes=15),
     )
     coordinator.data = {"hourly": [], "min_temp": None, "max_temp": None}
-    async_add_entities([RainWeather(coordinator, entry)])
+    async_add_entities([Weather(coordinator, entry)])
     entry.async_create_background_task(
         hass, coordinator.async_refresh(), "jma_pinpoint_weather first refresh"
     )
 
-class RainWeather(CoordinatorEntity, WeatherEntity):
+class Weather(CoordinatorEntity, WeatherEntity):
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_native_precipitation_unit = UnitOfPrecipitationDepth.MILLIMETERS
     _attr_supported_features = WeatherEntityFeature.FORECAST_HOURLY
@@ -56,14 +57,25 @@ class RainWeather(CoordinatorEntity, WeatherEntity):
         self.hass.async_create_task(self.async_update_listeners(["hourly"]))
         super()._handle_coordinator_update()
 
+    def _valid_hourly(self):
+        """予報時刻の3時間後が、まだ現在時刻以降のものだけ返す"""
+        now = dt_util.utcnow()
+        return [
+            item
+            for item in self.coordinator.data["hourly"]
+            if datetime.fromisoformat(item["datetime"]) + timedelta(hours=3) >= now
+        ]
+
     # ---- 現在の状態(予報の先頭を使う) ----
     @property
     def condition(self):
-        return self.coordinator.data["hourly"][0]["condition"] if self.coordinator.data["hourly"] else None
+        hourly = self._valid_hourly()
+        return hourly[0]["condition"] if hourly else None
 
     @property
     def native_temperature(self):
-        return self.coordinator.data["hourly"][0]["temperature"] if self.coordinator.data["hourly"] else None
+        hourly = self._valid_hourly()
+        return hourly[0]["temperature"] if hourly else None
 
     # ---- 予報 ----
     async def async_forecast_hourly(self) -> list[Forecast] | None:
@@ -75,7 +87,7 @@ class RainWeather(CoordinatorEntity, WeatherEntity):
                 "native_temperature": item["temperature"],
                 "native_precipitation": item["precipitation"],
             }
-            for item in self.coordinator.data["hourly"]
+            for item in self._valid_hourly()
         ]
 
     @property

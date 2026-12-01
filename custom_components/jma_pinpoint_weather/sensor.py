@@ -19,8 +19,21 @@ from homeassistant.helpers.update_coordinator import (
 from homeassistant.util import dt as dt_util
 
 from .amedas import get_amedas
-from .const import CONF_NC_INTERVAL, DEF_NC_INTERVAL, device_info
-from .forecast import get_nowcast, already_raining, parse_time, get_thunder_now, get_tornado_now
+from .const import (
+    CONF_NC_INTERVAL,
+    DEF_NC_INTERVAL,
+    CONF_NC_THRESHOLD,
+    DEF_NC_THRESHOLD,
+    device_info,
+)
+from .forecast import (
+    get_nowcast,
+    get_nowcast_now,
+    already_raining,
+    parse_time,
+    nc_threshold_to_value,
+)
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,10 +103,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
                     AmedasSensor(coordinator, entry, group, key, label, unit, device_class)
                 )
 
+    stage = entry.options.get(CONF_NC_THRESHOLD, DEF_NC_THRESHOLD)
+    min_value = nc_threshold_to_value(stage)
+
     def _fetch_nc():
+        nowcast = get_nowcast(lat, lon, "rain")
         return {
-            "nowcast": get_nowcast(lat, lon, "rain"),
-            "raining": already_raining(lat, lon),
+            "nowcast": nowcast,
+            "raining": already_raining(lat, lon, nowcast),
         }
 
     async def _update_nc():
@@ -113,12 +130,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
         update_interval=timedelta(minutes=interval),
     )
     await nc_coordinator.async_config_entry_first_refresh()
-    entities.append(RainStartSensor(nc_coordinator, entry))
+    entities.append(RainStartSensor(nc_coordinator, entry, min_value))
 
     def _fetch_thunder():
+        nowcast = get_nowcast(lat, lon, "thunder")
         return {
-            "nowcast": get_nowcast(lat, lon, "thunder"),
-            "now": get_thunder_now(lat, lon),
+            "nowcast": nowcast,
+            "now": get_nowcast_now(lat, lon, "thunder", nowcast),
         }
 
     async def _update_thunder():
@@ -140,9 +158,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities.append(ThunderSensor(thunder_coordinator, entry))
 
     def _fetch_tornado():
+        nowcast = get_nowcast(lat, lon, "tornado")
         return {
-            "nowcast": get_nowcast(lat, lon, "tornado"),
-            "now": get_tornado_now(lat, lon),
+            "nowcast": nowcast,
+            "now": get_nowcast_now(lat, lon, "tornado", nowcast),
         }
 
     async def _update_tornado():
@@ -197,11 +216,12 @@ class AmedasSensor(CoordinatorEntity, SensorEntity):
 class RainStartSensor(CoordinatorEntity, SensorEntity):
     _attr_device_class = _SDC.TIMESTAMP
 
-    def __init__(self, coordinator, entry):
+    def __init__(self, coordinator, entry, min_value):
         super().__init__(coordinator)
         self._attr_name = f"{entry.data['name']} ナウキャスト降水開始"
         self._attr_unique_id = f"{entry.unique_id}_rain_start"
         self._attr_device_info = device_info(entry)
+        self._min_value = min_value
         self._start = None  # 覚えておく降り始め時刻
         self._update_start()  # 最初の1回
 
@@ -212,7 +232,7 @@ class RainStartSensor(CoordinatorEntity, SensorEntity):
             # 降っていない: 今まで通り
             self._start = None
             for item in data["nowcast"]:
-                if item["rain"] > 0:
+                if item["rain"] >= self._min_value:
                     self._start = datetime.fromisoformat(item["datetime"])
                     break
         else:

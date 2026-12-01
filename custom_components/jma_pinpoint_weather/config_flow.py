@@ -112,6 +112,20 @@ class RainForecastOptionsFlow(OptionsFlow):
                     ),
                     vol.Coerce(int),
                 ),
+                vol.Required(
+                    CONF_NC_THRESHOLD,
+                    default=self.config_entry.options.get(CONF_NC_THRESHOLD, DEF_NC_THRESHOLD),
+                ): vol.All(
+                    selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=MIN_NC_THRESHOLD,
+                            max=MAX_NC_THRESHOLD,
+                            step=1,
+                            mode=selector.NumberSelectorMode.SLIDER,
+                        )
+                    ),
+                    vol.Coerce(int),
+                ),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)
